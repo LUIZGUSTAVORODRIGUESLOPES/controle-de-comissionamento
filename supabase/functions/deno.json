@@ -2,6 +2,7 @@
   "_versions": {
     "calculate-commissions": 59,
     "create-user": 38,
-    "send-reports": 35
+    "send-reports": 35,
+    "update-user-account": 2
   }
 }

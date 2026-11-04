@@ -11,7 +11,11 @@ import {
   ResetPasswordFormData,
   generateStrongPassword,
 } from '@/lib/auth-schemas'
+import { adminSetPasswordSchema, AdminSetPasswordFormData } from '@/lib/account-schemas'
+import { updateUserAccount } from '@/services/userAccountService'
+import { useAuth } from '@/hooks/use-auth'
 import { PasswordStrengthChecklist } from '@/components/PasswordStrengthChecklist'
+import { Mail, ShieldAlert } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
@@ -60,7 +64,14 @@ interface UserModalProps {
 
 export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserModalProps) {
   const { toast } = useToast()
+  const { appUser: callerUser } = useAuth()
   const isEditing = !!editingUser
+  // Apenas admin/manager podem editar e-mail/senha; o próprio usuário logado
+  // não pode alterar a própria conta por este caminho (usa Perfil/Alterar Senha).
+  const canEditAccount = callerUser?.role === 'admin' || callerUser?.role === 'manager'
+  const isSelfEdit = !!editingUser && !!callerUser && editingUser.id === callerUser.id
+  const canEditEmail = canEditAccount && !isSelfEdit
+  const canSetPassword = canEditAccount && !isSelfEdit
 
   // Estados locais para geração de senha na criação
   const [generatedPassword, setGeneratedPassword] = useState('')
@@ -112,6 +123,17 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
     },
     mode: 'onChange',
   })
+
+  // Form para DEFINIÇÃO DE NOVA SENHA PELO ADMIN (edição, mesmo fluxo do e-mail)
+  const setPasswordForm = useForm<AdminSetPasswordFormData>({
+    resolver: zodResolver(adminSetPasswordSchema),
+    defaultValues: { newPassword: '', confirmPassword: '' },
+    mode: 'onChange',
+  })
+  const [isSetPasswordOpen, setIsSetPasswordOpen] = useState(false)
+  const [isSubmittingSetPassword, setIsSubmittingSetPassword] = useState(false)
+  const [showSetPassword, setShowSetPassword] = useState(false)
+  const watchedSetPassword = setPasswordForm.watch('newPassword')
 
   // Observar a role em tempo real para controle dinâmico da UI
   const createRole = createForm.watch('role')
@@ -169,6 +191,9 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
       setIsResetSectionOpen(false)
       setShowResetPassword(false)
       setCopiedPassword(false)
+      setIsSetPasswordOpen(false)
+      setShowSetPassword(false)
+      setPasswordForm.reset({ newPassword: '', confirmPassword: '' })
 
       if (editingUser) {
         editForm.reset({
@@ -252,7 +277,37 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
         setCreateOutboundSetup('10.0')
       }
     }
-  }, [open, editingUser, createForm, editForm, resetForm])
+  }, [open, editingUser, createForm, editForm, resetForm, setPasswordForm])
+
+  // Submissão da definição de nova senha pelo administrador (Edge Function dedicada)
+  const onSubmitSetPassword = async (data: AdminSetPasswordFormData) => {
+    if (!editingUser || !canSetPassword) return
+
+    setIsSubmittingSetPassword(true)
+    try {
+      const result = await updateUserAccount({
+        userId: editingUser.id,
+        newPassword: data.newPassword,
+      })
+
+      toast({
+        title: 'Senha atualizada com sucesso',
+        description: result.message || 'O utilizador já pode entrar com a nova senha.',
+      })
+
+      setPasswordForm.reset({ newPassword: '', confirmPassword: '' })
+      setIsSetPasswordOpen(false)
+      await onSuccess()
+    } catch (err: any) {
+      toast({
+        title: 'Erro ao atualizar senha',
+        description: err.message || 'Não foi possível definir a nova senha do utilizador.',
+        variant: 'destructive',
+      })
+    } finally {
+      setIsSubmittingSetPassword(false)
+    }
+  }
 
   // Submissão da criação de usuário
   const onSubmitCreate = async (data: CreateUserFormData) => {
@@ -407,7 +462,31 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
     if (!editingUser) return
     const salaryNum = parseFloat(data.fixedSalary.replace(/\./g, '').replace(',', '.')) || 0
 
+    // Novo e-mail só é aplicado quando editável, diferente do atual e válido.
+    const normalizedEmail = data.email.trim().toLowerCase()
+    const emailChanged =
+      canEditEmail &&
+      !!normalizedEmail &&
+      normalizedEmail !== (editingUser.email || '').trim().toLowerCase()
+
     try {
+      // 1) E-mail: altera auth + perfil de forma consistente (Edge Function).
+      //    Se falhar, nada é persistido — o toast mostra o motivo e o fluxo para aqui.
+      if (emailChanged) {
+        try {
+          await updateUserAccount({ userId: editingUser.id, newEmail: normalizedEmail })
+        } catch (emailErr: any) {
+          toast({
+            title: 'Erro ao alterar e-mail',
+            description:
+              emailErr.message || 'Não foi possível alterar o e-mail. Nenhuma alteração foi salva.',
+            variant: 'destructive',
+          })
+          return
+        }
+      }
+
+      // 2) Demais dados cadastrais (perfil) via updateUser padrão.
       await updateUser(editingUser.id, {
         name: data.name.trim(),
         role: data.role,
@@ -451,7 +530,9 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
 
       toast({
         title: 'Utilizador Atualizado',
-        description: `Os dados de "${data.name}" foram atualizados com sucesso.`,
+        description: emailChanged
+          ? `Os dados e o e-mail de "${data.name}" foram atualizados com sucesso. O utilizador já pode entrar com o novo e-mail.`
+          : `Os dados de "${data.name}" foram atualizados com sucesso.`,
       })
 
       onOpenChange(false)
@@ -533,7 +614,10 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
   }
 
   const isSubmitting =
-    createForm.formState.isSubmitting || editForm.formState.isSubmitting || isSubmittingReset
+    createForm.formState.isSubmitting ||
+    editForm.formState.isSubmitting ||
+    isSubmittingReset ||
+    isSubmittingSetPassword
 
   return (
     <Dialog open={open} onOpenChange={(val) => !isSubmitting && onOpenChange(val)}>
@@ -575,22 +659,45 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
               </div>
 
               <div className="space-y-1.5">
-                <Label
-                  htmlFor="edit-email"
-                  className="text-xs font-semibold uppercase text-slate-700"
-                >
-                  E-mail Corporativo
-                </Label>
+                <div className="flex items-center justify-between">
+                  <Label
+                    htmlFor="edit-email"
+                    className="text-xs font-semibold uppercase text-slate-700"
+                  >
+                    E-mail Corporativo (Login)
+                  </Label>
+                  <Mail className="h-3.5 w-3.5 text-slate-400" />
+                </div>
                 <Input
                   id="edit-email"
                   type="email"
-                  disabled
+                  disabled={isSubmitting || !canEditEmail}
                   {...editForm.register('email')}
-                  className="h-10 bg-slate-100 text-slate-500 cursor-not-allowed"
+                  className={`h-10 ${
+                    canEditEmail ? '' : 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                  }`}
                 />
-                <p className="text-[11px] text-slate-500">
-                  O e-mail é a chave de login do usuário e não pode ser alterado diretamente.
-                </p>
+                {canEditEmail ? (
+                  <p className="text-[11px] text-slate-500">
+                    Editável: a alteração é aplicada no login (autenticação) e no perfil
+                    simultaneamente, sem afetar fechamentos anteriores.
+                  </p>
+                ) : isSelfEdit ? (
+                  <p className="text-[11px] text-amber-700 flex items-center gap-1.5">
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                    Para alterar o e-mail ou a senha da sua própria conta, utilize a área
+                    &ldquo;Alterar Senha&rdquo; do menu — esta tela edita apenas outros usuários.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    O e-mail é a chave de login do usuário e não pode ser alterado diretamente.
+                  </p>
+                )}
+                {editForm.formState.errors.email && (
+                  <p className="text-xs text-rose-600 font-medium">
+                    {editForm.formState.errors.email.message}
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -822,6 +929,95 @@ export function UserModal({ open, onOpenChange, editingUser, onSuccess }: UserMo
                 </Button>
               </div>
             </form>
+
+            {/* SEÇÃO ADMINISTRATIVA: DEFINIR NOVA SENHA (NOVO FLUXO — MÍNIMO 6 CARACTERES) */}
+            {canSetPassword && (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-indigo-700" />
+                    <span className="text-xs font-bold uppercase tracking-wider text-indigo-950">
+                      Definir Nova Senha
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setIsSetPasswordOpen(!isSetPasswordOpen)}
+                    disabled={isSubmitting || isSubmittingSetPassword}
+                    className="h-7 text-xs bg-white border-indigo-300 text-indigo-900 hover:bg-indigo-100"
+                  >
+                    {isSetPasswordOpen ? 'Ocultar' : 'Definir Senha'}
+                  </Button>
+                </div>
+
+                <p className="text-[11px] text-indigo-800 leading-relaxed">
+                  Defina uma nova senha (mínimo 6 caracteres) que substitui a atual. A sessão deste
+                  administrador permanece ativa — apenas o login do usuário é afetado.
+                </p>
+
+                {isSetPasswordOpen && (
+                  <form
+                    onSubmit={setPasswordForm.handleSubmit(onSubmitSetPassword)}
+                    className="pt-2 border-t border-indigo-200/80 space-y-3"
+                    noValidate
+                  >
+                    <div className="space-y-1.5">
+                      <Input
+                        type={showSetPassword ? 'text' : 'password'}
+                        placeholder="Nova senha (mínimo 6 caracteres)"
+                        disabled={isSubmittingSetPassword}
+                        {...setPasswordForm.register('newPassword')}
+                        className="h-9 text-xs"
+                      />
+                      {setPasswordForm.formState.errors.newPassword && (
+                        <p className="text-xs text-rose-600 font-medium">
+                          {setPasswordForm.formState.errors.newPassword.message}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Input
+                        type={showSetPassword ? 'text' : 'password'}
+                        placeholder="Confirmar nova senha"
+                        disabled={isSubmittingSetPassword}
+                        {...setPasswordForm.register('confirmPassword')}
+                        className="h-9 text-xs"
+                      />
+                      {setPasswordForm.formState.errors.confirmPassword && (
+                        <p className="text-xs text-rose-600 font-medium">
+                          {setPasswordForm.formState.errors.confirmPassword.message}
+                        </p>
+                      )}
+                    </div>
+
+                    <PasswordStrengthChecklist password={watchedSetPassword || ''} />
+
+                    <div className="flex justify-end pt-1">
+                      <Button
+                        type="submit"
+                        disabled={isSubmittingSetPassword}
+                        className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs h-8 px-3 gap-1.5"
+                      >
+                        {isSubmittingSetPassword ? (
+                          <>
+                            <div className="h-3 w-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                            <span>Atualizando...</span>
+                          </>
+                        ) : (
+                          <>
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>Salvar Nova Senha</span>
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
 
             {/* SEÇÃO ADMINISTRATIVA: REDEFINIÇÃO DE SENHA */}
             <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 space-y-3">
