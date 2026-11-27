@@ -1,6 +1,7 @@
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { corsHeaders } from '../_shared/cors.ts'
+import { persistDispatchLog, toLogRecipients, type DispatchLogDraft } from './dispatch-log.ts'
 
 export type RecipientKind = 'self' | 'cc_hr' | 'cc_finance' | 'admin_copy' | 'custom'
 
@@ -72,6 +73,9 @@ interface SendReportsRequestBody {
 }
 
 Deno.serve(async (req: Request) => {
+  // Contexto do registro no histórico (preenchido após a autenticação do chamador)
+  let logCtx: DispatchLogDraft | null = null
+
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
@@ -131,6 +135,27 @@ Deno.serve(async (req: Request) => {
     // Service client para operações privilegiadas
     const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
+    // Contexto do registro em email_dispatch_log: a partir daqui toda execução é registrada,
+    // inclusive as que falham (o registro de falha usa este contexto).
+    logCtx = {
+      triggered_by: callerAuthUser.id,
+      triggered_by_name: callerAuthUser.email || 'Usuário',
+      triggered_by_email: callerAuthUser.email || '',
+      competence: null,
+      view_type: null,
+      time_mode: null,
+      filters: {},
+    }
+
+    // Resposta de erro que também grava o registro no histórico
+    const failResponse = async (message: string, status: number) => {
+      if (logCtx) await persistDispatchLog(supabase, logCtx, 'error', [], message)
+      return new Response(JSON.stringify({ success: false, error: message }), {
+        status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
     // Checar perfil do chamador
     const { data: callerProfile } = await supabase
       .from('users')
@@ -138,13 +163,16 @@ Deno.serve(async (req: Request) => {
       .eq('id', callerAuthUser.id)
       .maybeSingle()
 
+    if (callerProfile) {
+      logCtx.triggered_by_name =
+        callerProfile.name?.trim() || callerProfile.email || logCtx.triggered_by_name
+      logCtx.triggered_by_email = callerProfile.email?.trim() || logCtx.triggered_by_email
+    }
+
     if (!callerProfile || (callerProfile.role !== 'admin' && callerProfile.role !== 'manager')) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          error: 'Acesso negado. Apenas administradores e gestores podem disparar relatórios.',
-        }),
-        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      return await failResponse(
+        'Acesso negado. Apenas administradores e gestores podem disparar relatórios.',
+        403,
       )
     }
 
@@ -243,13 +271,7 @@ Deno.serve(async (req: Request) => {
     // 5. Fetch all users from users table for reference & role lookup
     const { data: allUsersData, error: allUsersError } = await supabase.from('users').select('*')
     if (allUsersError || !allUsersData) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          error: 'Falha ao buscar usuários do sistema.',
-        }),
-        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      )
+      return await failResponse('Falha ao buscar usuários do sistema.', 500)
     }
 
     const usersById = new Map<string, any>()
@@ -258,6 +280,9 @@ Deno.serve(async (req: Request) => {
       if (u.id) usersById.set(u.id, u)
       if (u.email) usersByEmail.set(u.email.toLowerCase().trim(), u)
     }
+
+    // Papel de cada destinatário (para o histórico); destinatários externos ficam como 'custom'
+    const roleOfEmail = (email: string): string => usersByEmail.get(email)?.role ?? 'custom'
 
     // 6. Determinar os dados base (se fornecidos pelo payload da tela ou buscados no banco)
     const effectiveViewType: 'summary' | 'detailed' =
@@ -275,6 +300,14 @@ Deno.serve(async (req: Request) => {
         : isSingleSellerFiltered
           ? singleFilteredUser?.name || 'Vendedor selecionado'
           : `${rawFilteredUserIds.map((id) => usersById.get(id)?.name || id).join(', ')}`)
+
+    // Preenche os filtros usados no registro do histórico
+    if (logCtx) {
+      logCtx.competence = competenceText
+      logCtx.view_type = effectiveViewType
+      logCtx.time_mode = requestFilters?.timeMode ?? null
+      logCtx.filters = { ...(requestFilters ?? {}), userFilterLabel: reportUserFilterLabel }
+    }
 
     // Se a tela não enviou summaryRows / detailedRows, montamos a partir do banco
     let dbBillings: any[] = []
@@ -594,13 +627,7 @@ Deno.serve(async (req: Request) => {
     }
 
     if (emailDispatchPlan.length === 0) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          error: 'Nenhum destinatário válido selecionado para o envio.',
-        }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      )
+      return await failResponse('Nenhum destinatário válido selecionado para o envio.', 400)
     }
 
     // 8. Graceful execution check: Is RESEND_API_KEY configured?
@@ -608,6 +635,18 @@ Deno.serve(async (req: Request) => {
       console.warn(
         'RESEND_API_KEY não está configurada no ambiente. Simulação de envio realizada com sucesso.',
       )
+      if (logCtx) {
+        await persistDispatchLog(
+          supabase,
+          logCtx,
+          'simulated',
+          toLogRecipients(
+            emailDispatchPlan,
+            emailDispatchPlan.map(() => ({ status: 'simulated' as const })),
+            roleOfEmail,
+          ),
+        )
+      }
       return new Response(
         JSON.stringify({
           success: true,
@@ -1053,6 +1092,23 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    // Registro no histórico: status geral e resultado individual de cada destinatário
+    if (logCtx) {
+      const okCount = deliveryResults.filter((d) => d.status === 'sent').length
+      const overallStatus =
+        okCount === deliveryResults.length ? 'sent' : okCount === 0 ? 'failed' : 'partial'
+      await persistDispatchLog(
+        supabase,
+        logCtx,
+        overallStatus,
+        toLogRecipients(
+          emailDispatchPlan,
+          deliveryResults.map((d) => ({ status: d.status, error: d.friendlyError })),
+          roleOfEmail,
+        ),
+      )
+    }
+
     const sentCount = deliveryResults.filter((d) => d.status === 'sent').length
     const failedDeliveries = deliveryResults.filter((d) => d.status === 'failed')
 
@@ -1080,6 +1136,18 @@ Deno.serve(async (req: Request) => {
     )
   } catch (err: any) {
     console.error('Erro na Edge Function send-reports:', err)
+    // Tenta registrar a falha no histórico, mesmo quando ela ocorreu depois da autenticação
+    const logUrl = Deno.env.get('SUPABASE_URL')
+    const logKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
+    if (logCtx && logUrl && logKey) {
+      await persistDispatchLog(
+        createClient(logUrl, logKey),
+        logCtx,
+        'error',
+        [],
+        err?.message || 'Erro interno no servidor.',
+      )
+    }
     return new Response(
       JSON.stringify({ success: false, error: err.message || 'Erro interno no servidor.' }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },

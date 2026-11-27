@@ -55,6 +55,8 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { format, parseISO } from 'date-fns'
 import { ptBR } from 'date-fns/locale'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ScrollText } from 'lucide-react'
+import { MonitoringSection } from '@/components/monitoring/MonitoringSection'
 import {
   Card,
   CardContent,
@@ -634,6 +636,13 @@ export default function Settings() {
             <Receipt className="h-4 w-4" />
             <span>Impostos & Fórmulas ({taxes.length})</span>
           </TabsTrigger>
+          <TabsTrigger
+            value="monitoring"
+            className="data-[state=active]:bg-white data-[state=active]:text-[#0F766E] font-semibold gap-2"
+          >
+            <ScrollText className="h-4 w-4" />
+            <span>Logs & Monitoramento</span>
+          </TabsTrigger>
         </TabsList>
 
         {/* =========================================================================
@@ -1184,6 +1193,13 @@ export default function Settings() {
               </div>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        {/* =========================================================================
+            TAB 4: LOGS & MONITORAMENTO (rota já restrita a admin e manager)
+           ========================================================================= */}
+        <TabsContent value="monitoring" className="space-y-4">
+          <MonitoringSection />
         </TabsContent>
       </Tabs>
 
